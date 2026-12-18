@@ -14,10 +14,11 @@
  */
 
 const { createHash } = require('crypto');
-const pLimit = require('p-limit');
+const { runPool } = require('../utils/pool');
 const { normalizeTitle } = require('../parser/articleIdentity');
 const { extractHostname } = require('../parser/urlParser');
 const { createBrowserSession } = require('../crawler/browserSession');
+const { getDomainLists, junkReason } = require('../config/domainLists');
 const log = require('../output/logger');
 
 // Bump when classification logic changes, so stored labels are recomputed.
@@ -120,6 +121,12 @@ function markRepublished(store) {
   return marked;
 }
 
+/** Truy vấn mà bài tìm được hầu hết bị loại: crawl chỉ đọc link có tiêu đề liên quan của chúng. */
+function noisyQueryGroups(store, profileName) {
+  return queryPrecision(store, profileName)
+    .filter(group => group.rejected >= NOISY_MIN_REJECTED && group.accepted_rate < NOISY_MAX_RATE);
+}
+
 function queryPrecision(store, profileName) {
   return store.sql(`SELECT q.brand, q.kind, q.channel, q.query, COUNT(DISTINCT d.url_key) AS results,
       COUNT(DISTINCT CASE WHEN l.relevance = 'accepted' THEN d.url_key END) AS accepted,
@@ -141,18 +148,20 @@ function queryPrecision(store, profileName) {
 async function runEnrich(store, { profile, classifier, fetchArticle, launchBrowser, closeBrowser,
   concurrency = 4, reclassify = false, browserRecycleArticles = 300, progressIntervalMs = 60000, shouldStop = () => false }) {
   const runId = store.startRun({ profile: profile.name, mode: 'enrich', args: { reclassify } });
+  const lists = getDomainLists({ profileName: profile.name });
   const browser = launchBrowser
     ? createBrowserSession({ launchBrowser, closeBrowser, recycleAfter: browserRecycleArticles }) : null;
   const stats = { articles: 0, refetched: 0, refetch_failed: 0, classified: 0, accepted: 0, rejected: 0,
     waiting_for_content: 0, republished: 0 };
-  const limit = pLimit(Math.max(1, concurrency));
 
   async function refetch(article) {
     if (!fetchArticle) return false;
-    const info = await fetchArticle(article.url, { ensureBrowser: browser ? browser.ensure : async () => {} });
+    const info = await fetchArticle(article.url, { ensureBrowser: browser ? browser.ensure : async () => {},
+      skipTarget: url => junkReason(lists, url) });
     if (info.fetchMethod === 'browser') browser?.countFetch();
     // Throttled Google News link: left as missing so a later enrich tries again.
-    if (info.deferred) return false;
+    // A junk site is not read; the imported row stays as it was.
+    if (info.deferred || info.excluded) return false;
     const text = info.articleText || '';
     if (info.error || info.notArticle || !info.articleTitle || text.length < 200) {
       // Not retried by later runs; the imported row and its label stay as they were.
@@ -203,24 +212,23 @@ async function runEnrich(store, { profile, classifier, fetchArticle, launchBrows
     `${stats.accepted} accepted / ${stats.rejected} rejected; ${stats.refetch_failed} unavailable; ` +
     `${classifier.usage?.calls || 0} Gemini calls.`);
   try {
-    const ids = store.profileArticleIds(profile.name);
+    // Only articles that need work are loaded; a reclassify run checks them all.
+    const ids = reclassify ? store.profileArticleIds(profile.name)
+      : store.profileArticleIdsDue(profile.name, [ENRICH_VERSION, LEGACY_VERSION]);
     total = ids.length;
     progress();
     if (progressIntervalMs > 0) {
       progressTimer = setInterval(progress, progressIntervalMs);
       progressTimer.unref();
     }
-    for (let index = 0; index < ids.length && !shouldStop(); index += concurrency * 4) {
-      const results = await Promise.allSettled(ids.slice(index, index + concurrency * 4).map(id => limit(() => enrichOne(id))));
-      checked += results.filter(result => result.status === 'fulfilled').length;
-      const failed = results.find(result => result.status === 'rejected');
-      if (failed) throw failed.reason;
-      if (browser) await browser.recycleIfDue();
-    }
+    await runPool(ids, {
+      concurrency: Math.max(1, concurrency), shouldStop,
+      worker: async id => { await enrichOne(id); checked++; },
+      maintenance: browser ? { due: browser.isRecycleDue, run: browser.recycleIfDue } : null,
+    });
     stats.republished = markRepublished(store);
     if (classifier.usage) stats.gemini = { ...classifier.usage };
-    const precision = queryPrecision(store, profile.name);
-    stats.noisy_queries = precision.filter(group => group.rejected >= NOISY_MIN_REJECTED && group.accepted_rate < NOISY_MAX_RATE);
+    stats.noisy_queries = noisyQueryGroups(store, profile.name);
     status = shouldStop() ? 'interrupted' : 'done';
     return stats;
   } finally {
@@ -231,4 +239,4 @@ async function runEnrich(store, { profile, classifier, fetchArticle, launchBrows
   }
 }
 
-module.exports = { runEnrich, classifyStored, markRepublished, queryPrecision, ENRICH_VERSION, LEGACY_VERSION };
+module.exports = { runEnrich, classifyStored, markRepublished, queryPrecision, noisyQueryGroups, ENRICH_VERSION, LEGACY_VERSION };

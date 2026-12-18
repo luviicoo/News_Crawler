@@ -20,6 +20,13 @@ const MAX_BYTES = 5 * 1024 * 1024;
  */
 function createStaticPage(html, url) {
   const { window, document } = parseHTML(html);
+  // linkedom's innerText is textContent, so code and styles would read as page
+  // text (a date in an inline script taken as the publish date, a CAPTCHA word in
+  // a bundle). A browser never shows them; only JSON-LD data is kept.
+  for (const element of document.querySelectorAll('script, style, noscript, template')) {
+    if (element.tagName === 'SCRIPT' && /ld\+json/i.test(element.getAttribute('type') || '')) continue;
+    element.remove();
+  }
   // Relative canonical/hreflang links resolve against the article URL.
   if (!document.querySelector('base[href]') && document.head) {
     const base = document.createElement('base');

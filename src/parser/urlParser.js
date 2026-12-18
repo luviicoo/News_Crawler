@@ -27,7 +27,6 @@ const REDIRECT_PARAM_KEYS = [
 ];
 
 const crypto = require('crypto');
-const log = require('../output/logger');
 const {
   LANGUAGE_SEGMENTS,
   STRIPPED_SUBDOMAINS,
@@ -38,7 +37,6 @@ const {
 const LANGUAGE_SEGMENT_SET = new Set(LANGUAGE_SEGMENTS);
 const STRIPPED_SUBDOMAIN_SET = new Set(STRIPPED_SUBDOMAINS);
 const IGNORED_QUERY_PARAM_SET = new Set(IGNORED_QUERY_PARAMS);
-const seenUrls = new Set();
 
 function decodeRepeatedly(value, maxRounds = 2) {
   let current = String(value || '').trim();
@@ -346,31 +344,6 @@ function buildHomepage(domain) {
   return `https://${clean}`;
 }
 
-function buildSeenKey(url, scope = '') {
-  return `${String(scope || '').trim().toLowerCase()}\n${buildArticleKey(url) || normalizeUrl(url)}`;
-}
-
-function isDuplicate(url, scope = '') {
-  const key = buildSeenKey(url, scope);
-  if (seenUrls.has(key)) {
-    log.skip(url);
-    return true;
-  }
-  return false;
-}
-
-function markSeen(url, scope = '') {
-  seenUrls.add(buildSeenKey(url, scope));
-}
-
-function seenCount() {
-  return seenUrls.size;
-}
-
-function resetSeenUrls() {
-  seenUrls.clear();
-}
-
 module.exports = {
   resolveGoogleRedirect,
   normalizeUrl,
@@ -380,8 +353,4 @@ module.exports = {
   isSameSite,
   extractHostname,
   buildHomepage,
-  isDuplicate,
-  markSeen,
-  seenCount,
-  resetSeenUrls,
 };

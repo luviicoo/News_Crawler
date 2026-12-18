@@ -3,7 +3,7 @@
 /**
  * Chống trùng bài SAU khi đã mở trang (có URL thật, canonical, hreflang).
  *
- * Bước chống trùng trước khi mở bài (isDuplicate trong urlParser) chỉ thấy URL
+ * Trước khi mở bài, crawler chỉ thấy URL
  * từ Google News, thường là link trung gian news.google.com/rss/articles/...
  * Hai link trung gian khác nhau có thể dẫn về cùng 1 bài, nên cần kiểm tra lại
  * ở đây trước khi chụp ảnh và ghi CSV.

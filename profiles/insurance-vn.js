@@ -31,6 +31,10 @@ function hasPrudentialVietnamMention(value, { normalizeText }) {
 const FWD_DRIVETRAIN = [
   /(?:cầu trước|dẫn động(?: cầu trước)?)\s*\(?\s*FWD\s*\)?/giu,
   /\b(?:FWD|AWD|RWD|4WD)(?:\s*\/\s*(?:FWD|AWD|RWD|4WD))+\b/gu,
+  // Spec tables: "Dẫn động FWD FWD FWD AWD".
+  /\b(?:FWD|AWD|RWD|4WD)(?:\s+(?:FWD|AWD|RWD|4WD))+\b/gu,
+  // Car trims: "2.5 Deluxe FWD", "1.5 Turbo Premium FWD".
+  /\b\d\.\d\s*(?:L\s+)?(?:[A-Za-z]+\s+){0,3}FWD\b/gu,
 ];
 
 // FWD Assurance Việt Nam (tiền thân Vietcombank Cardif) là pháp nhân khác
@@ -109,11 +113,19 @@ module.exports = {
       /\bprudential (?:viet nam|vietnam)\b|\bbao hiem nhan tho prudential\b/.test(content),
   },
 
+  // Chỉ lấy báo trong nước: tên miền đuôi .vn, hoặc tên miền khác nhưng bài viết
+  // bằng tiếng Việt (baomoi.com, brandsvietnam.com...). Báo nước ngoài bị loại khi export.
+  localPress: { domainSuffixes: ['.vn'] },
+  // Site rác/nước ngoài của profile này nằm trong lists/junk-sites.csv (scope insurance-vn).
+
   // Parent-company, regional, and foreign-market coverage is outside the
   // Vietnam competitor scope even when a Vietnamese publisher translates it.
   excludePhrases: [
     'chubb life hong kong', 'co phieu generali', 'generali tokenized', 'jefferies generali',
     'manulife financial', 'prudential financial', 'prudential plc', 'sun life asia', 'sun life financial',
+    // Building addresses and foreign Generali units, not the Vietnam insurers.
+    'manulife tower', 'manulife place', 'generali china', 'generali asset management',
+    'generali investments', 'cong ty quan ly tai san generali',
   ],
 
   brands: [

@@ -28,8 +28,10 @@ function createBrowserSession({ launchBrowser, closeBrowser, recycleAfter = 300 
   }
 
   // Call only while no article tab or search is using the browser.
+  const isRecycleDue = () => Boolean(launched && recycleAfter && sinceLaunch >= recycleAfter && !recycling);
+
   async function recycleIfDue() {
-    if (!launched || !recycleAfter || sinceLaunch < recycleAfter || recycling) return;
+    if (!isRecycleDue()) return;
     log.debug(`Restarting browser after ${sinceLaunch} articles to release memory.`);
     recycling = (async () => {
       await closeBrowser();
@@ -48,7 +50,7 @@ function createBrowserSession({ launchBrowser, closeBrowser, recycleAfter = 300 
   }
 
   return {
-    ensure, recycleIfDue, close,
+    ensure, recycleIfDue, isRecycleDue, close,
     countFetch: () => { sinceLaunch++; },
     waitForRecycle: () => recycling,
   };

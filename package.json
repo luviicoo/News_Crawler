@@ -15,6 +15,7 @@
     "export": "node src/index.js export",
     "import": "node src/index.js import",
     "status": "node src/index.js status",
+    "domains": "node src/index.js domains",
     "test": "node --test",
     "postinstall": "node scripts/patch-playwright-extra.js"
   },

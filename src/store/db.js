@@ -289,6 +289,53 @@ function openStore(file) {
       .run(status, error, articleId, fetchMethod, now(), urlKey);
   }
 
+  /**
+   * URL bị bỏ qua vì thuộc site rác (status 'excluded') mà nay không còn trong
+   * list (người dùng QC lại) được đưa về hàng chờ.
+   * @param {(row:{url:string, publisher_domain:string, last_error:string}) => boolean} stillExcluded
+   * @returns {number} số URL được đưa lại hàng chờ
+   */
+  function resetExcluded(stillExcluded) {
+    return requeue('excluded', stillExcluded);
+  }
+  /** URL ở trạng thái `status` mà `stillHeld(row)` không còn đúng được đưa lại hàng chờ. */
+  function requeue(status, stillHeld) {
+    const rows = sql('SELECT url_key, url, publisher_domain, last_error FROM discovered_urls WHERE status = ?').all(status);
+    const reset = rows.filter(row => !stillHeld(row));
+    if (reset.length) {
+      transaction(() => {
+        for (const row of reset) {
+          sql("UPDATE discovered_urls SET status = 'pending', attempts = 0, last_error = NULL WHERE url_key = ?").run(row.url_key);
+        }
+      });
+    }
+    return reset.length;
+  }
+
+  /** Truy vấn (channel, query) đã tìm thấy URL này. */
+  function queriesOfUrl(urlKey) {
+    return sql(`SELECT DISTINCT q.channel, q.query FROM query_hits h JOIN search_queries q ON q.id = h.query_id
+      WHERE h.url_key = ?`).all(urlKey);
+  }
+  /** URL bị lọc vì nhiễu nhưng vừa được một truy vấn khác tìm thấy: đưa lại hàng chờ. */
+  function unfilterUrls(urlKeys) {
+    const reset = [];
+    for (const key of urlKeys) {
+      const changes = sql("UPDATE discovered_urls SET status = 'pending', last_error = NULL WHERE url_key = ? AND status = 'filtered'")
+        .run(key).changes;
+      if (changes) reset.push(key);
+    }
+    return reset;
+  }
+
+  /** Mỗi URL đã tìm thấy kèm bài (nếu đã đọc) và nhãn của profile: dữ liệu cho domain discovery. */
+  function publisherRows(profile) {
+    return sql(`SELECT d.url_key, d.url, d.status, d.publisher_domain AS rss_domain, d.rss_title,
+        a.article_id, a.url AS article_url, a.publisher_domain AS article_domain, a.title, a.content_status, l.relevance
+      FROM discovered_urls d LEFT JOIN articles a ON a.article_id = d.article_id
+      LEFT JOIN article_labels l ON l.article_id = d.article_id AND l.profile = ?`).all(profile);
+  }
+
   // ─── Articles ─────────────────────────────────────────────────────────────
   function getArticle(articleId) {
     const row = sql('SELECT * FROM articles WHERE article_id = ?').get(articleId);
@@ -348,6 +395,21 @@ function openStore(file) {
         WHERE q.profile = ? AND d.article_id IS NOT NULL
       UNION SELECT article_id AS id FROM article_labels WHERE profile = ?`).all(profile, profile).map(row => row.id);
   }
+  /**
+   * Bài của profile cần enrich: chưa có nhãn, nhãn của phiên bản khác `versions`,
+   * hoặc chưa có toàn văn. Bài đã phân loại không phải đọc lại mỗi lượt.
+   */
+  function profileArticleIdsDue(profile, versions) {
+    const marks = versions.map(() => '?').join(', ');
+    return sql(`SELECT p.id FROM (SELECT DISTINCT d.article_id AS id FROM discovered_urls d
+          JOIN query_hits h ON h.url_key = d.url_key JOIN search_queries q ON q.id = h.query_id
+          WHERE q.profile = ? AND d.article_id IS NOT NULL
+        UNION SELECT article_id AS id FROM article_labels WHERE profile = ?) p
+      LEFT JOIN article_labels l ON l.article_id = p.id AND l.profile = ?
+      LEFT JOIN articles a ON a.article_id = p.id
+      WHERE l.article_id IS NULL OR l.enrich_version NOT IN (${marks}) OR a.content_status = 'missing'`)
+      .all(profile, profile, profile, ...versions).map(row => row.id);
+  }
   function foundByKinds(articleId, profile) {
     return sql(`SELECT DISTINCT q.kind FROM discovered_urls d JOIN query_hits h ON h.url_key = d.url_key
       JOIN search_queries q ON q.id = h.query_id WHERE d.article_id = ? AND q.profile = ?`).all(articleId, profile)
@@ -391,9 +453,9 @@ function openStore(file) {
     getLlmCache, setLlmCache,
     startRun, finishRun,
     getQuery, upsertQuery, recordQueryResult,
-    setRunPlan, planUrls, planUrlStatuses, updateUrl,
+    setRunPlan, planUrls, planUrlStatuses, updateUrl, resetExcluded, requeue, queriesOfUrl, unfilterUrls, publisherRows,
     getArticle, hydrateArticle, saveArticle, getContent, articleIdentities,
-    profileArticleIds, foundByKinds, getLabel, saveLabel,
+    profileArticleIds, profileArticleIdsDue, foundByKinds, getLabel, saveLabel,
   };
 }
 

@@ -195,7 +195,9 @@ function slugify(str) {
 }
 
 module.exports = {
+  BOM,
   COLUMNS,
+  escapeCsvField,
   rowToCsvLine,
   createCsvWriter,
   buildOutputPath,

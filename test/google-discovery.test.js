@@ -102,3 +102,17 @@ test('stop requests prevent further recursive RSS searches', async () => {
     assert.equal(stub.mock.callCount(), 1);
   } finally { stub.mock.restore(); }
 });
+
+test('a saturated feed is not split when the plan already searches each month', async () => {
+  resetSearchStats();
+  const stub = test.mock.method(globalThis, 'fetch', async () => {
+    const items = Array.from({ length: 100 }, (_, i) => `<item><title>Prudential ${i}</title><link>https://example.vn/${i}</link></item>`).join('');
+    return { ok: true, text: async () => `<rss><channel>${items}</channel></rss>` };
+  });
+  try {
+    const cards = await searchGoogleNewsRss('Prudential', { from: '2024-01-01', to: '2024-06-30' }, { split: false });
+    assert.equal(stub.mock.callCount(), 1);
+    assert.equal(cards.length, 100);
+    assert.equal(getSearchStats().saturatedDayQueries.length, 0);
+  } finally { stub.mock.restore(); }
+});

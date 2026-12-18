@@ -4,9 +4,10 @@ const fs = require('fs');
 
 /**
  * Đọc CSV (RFC 4180: ô trong ngoặc kép, "" là một dấu nháy, xuống dòng trong ô)
- * thành mảng object theo dòng tiêu đề. Bỏ BOM ở đầu file.
+ * thành mảng object theo dòng tiêu đề. Bỏ BOM ở đầu file. `delimiter` là ','
+ * (mặc định) hoặc ';' (Excel ở một số vùng lưu CSV bằng dấu chấm phẩy).
  */
-function parseCsv(text) {
+function parseCsv(text, delimiter = ',') {
   const rows = [];
   let row = [];
   let field = '';
@@ -20,7 +21,7 @@ function parseCsv(text) {
       else field += char;
     } else if (char === '"') {
       quoted = true;
-    } else if (char === ',') {
+    } else if (char === delimiter) {
       row.push(field); field = '';
     } else if (char === '\n' || char === '\r') {
       if (char === '\r' && input[index + 1] === '\n') index++;

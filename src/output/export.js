@@ -14,7 +14,7 @@ const { COLUMNS, createCsvWriter } = require('./artifacts');
 const { readCsvFile } = require('./csvRead');
 const { buildHomepage } = require('../parser/urlParser');
 const { formatDateVN } = require('../parser/dateParser');
-const { isBlocked } = require('../crawler/sources');
+const { isBlocked, isOutOfScope } = require('../crawler/sources');
 const { findMentionedProducts } = require('../utils/articleClassifier');
 const log = require('./logger');
 
@@ -49,17 +49,31 @@ function readArticleIds(file) {
 }
 
 /** Dòng CSV cho các bài được nhận của profile. */
+// YYYY-MM-DD shifted by whole days.
+function shiftDay(dateKey, days) {
+  const date = new Date(`${dateKey}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
 function selectRows(store, { profile, brands, dateRange, withinRange }) {
   const selected = new Set(brands.map(def => def.brand));
   const allSelected = profile.brands.every(def => selected.has(def.brand));
+  // Stored dates are ISO UTC; a day either side covers any time zone, and
+  // withinRange still decides the exact (Vietnam) day below. This keeps the
+  // full text of articles outside the range from being loaded at all.
+  const bounds = dateRange?.from && dateRange?.to ? [shiftDay(dateRange.from, -1), shiftDay(dateRange.to, 2)] : null;
   const records = store.sql(`SELECT a.*, l.label, l.mentioned_brands_json, l.sentiment, l.classification_source,
       c.body_text FROM article_labels l JOIN articles a ON a.article_id = l.article_id
       LEFT JOIN article_contents c ON c.article_id = a.article_id
-      WHERE l.profile = ? AND l.relevance = 'accepted' ORDER BY a.publish_date, a.article_id`).all(profile.name);
+      WHERE l.profile = ? AND l.relevance = 'accepted'${bounds ? ' AND a.publish_date >= ? AND a.publish_date < ?' : ''}
+      ORDER BY a.publish_date, a.article_id`).all(profile.name, ...(bounds || []));
   const rows = [];
   for (const record of records) {
     if (!record.publish_date || !withinRange(record.publish_date, dateRange)) continue;
     if (isBlocked(record.url) || isBlocked(record.publisher_domain)) continue;
+    if (isOutOfScope(profile, { url: record.url, domain: record.publisher_domain,
+      text: `${record.title || ''} ${record.sapo || ''} ${record.body_text || ''}` })) continue;
     const mentioned = JSON.parse(record.mentioned_brands_json || '[]');
     // A single-brand export keeps that brand's rows and industry rows naming it.
     if (!allSelected && !selected.has(record.label) && !mentioned.some(brand => selected.has(brand))) continue;

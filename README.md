@@ -34,6 +34,7 @@ crawl (Phase 1)  →  store SQLite (output/news.db)  →  enrich (Phase 2)  → 
 | `npm.cmd run export` | Xuất CSV từ store theo profile, hãng, khoảng ngày |
 | `npm.cmd run import -- <file>` | Nhập checkpoint `.state.jsonl` hoặc CSV của bản cũ vào store |
 | `npm.cmd run status` | Thống kê store: số bài, bài có toàn văn, bài PR, nhãn, các lượt chạy gần nhất |
+| `npm.cmd run domains` | Đề xuất site rác / báo chính thống mới vào `lists/*.csv` để QC (cũng tự chạy sau crawl/enrich) |
 
 ```powershell
 # Khoảng ngày gồm cả ngày đầu và ngày cuối
@@ -153,16 +154,15 @@ npm.cmd run import -- output/prudential_pr_20180101_20260930_reviewed.csv
 | `HTTP_PER_DOMAIN` | `2` | Số yêu cầu cùng lúc tới một báo |
 | `ARTICLE_CONCURRENCY` | `3` | Số tab trình duyệt cho bài HTTP không đọc được |
 | `GN_DECODE_CONCURRENCY` | `2` | Số link Google News giải mã cùng lúc |
-| `GN_DECODE_DELAY_MS` | `2000` | Khoảng cách tối thiểu giữa hai lần giải mã link Google News, mili giây (±25% ngẫu nhiên). Ở 1000 (1 link/giây), Google chặn sau khoảng 50 phút. Sau HTTP 429 khoảng cách tăng gấp đôi (tối đa 10 giây), sau 200 lần thành công liên tiếp giảm dần về mức này |
+| `GN_DECODE_DELAY_MS` | `2000` | Khoảng cách tối thiểu giữa hai lần giải mã link Google News, mili giây (±25% ngẫu nhiên). Ở 1000 (1 link/giây), Google chặn sau khoảng 50 phút. Sau HTTP 429 khoảng cách tăng gấp đôi (tối đa 10 giây), sau 50 lần thành công liên tiếp giảm dần về mức này; giữa các lượt chạy, khoảng cách đã lưu giảm một nửa sau mỗi giờ không bị chặn |
 | `GN_DECODE_COOLDOWN_MS` | `600000` | Thời gian chờ khi Google chặn giải mã (HTTP 429); tăng gấp đôi nếu vẫn bị chặn, tối đa 60 phút. Trạng thái chặn lưu ở `output/news.db.gn-decode.json` để lượt sau không gọi lại Google khi còn bị chặn |
 | `ENRICH_CONCURRENCY` | `4` | Số bài phân loại cùng lúc (số lệnh gọi Gemini song song) |
 | `PAGE_TIMEOUT` | `30000` | Thời gian chờ tải bài (HTTP và trình duyệt), mili giây |
 | `SEARCH_DELAY_MIN`, `SEARCH_DELAY_MAX` | `3000`, `6000` | Nghỉ trước mỗi truy vấn Web, mili giây |
 | `RSS_DELAY_MIN`, `RSS_DELAY_MAX` | `1000`, `2000` | Nghỉ trước mỗi truy vấn RSS, mili giây |
-| `ARTICLE_DELAY_MIN`, `ARTICLE_DELAY_MAX` | `500`, `1500` | Nghỉ sau mỗi bài đọc bằng trình duyệt, mili giây |
 | `DAILY_DAYS` | `3` | Số ngày gần nhất cho `--daily`; CLI `--days` ưu tiên |
 | `DEDUPE_WITH` | Trống | CSV lịch sử để không thêm lại bài vào CSV daily |
-| `ARTICLE_MAX_ATTEMPTS` | `3` | Số lần thử một bài lỗi ở chế độ `--daily` |
+| `ARTICLE_MAX_ATTEMPTS` | `3` | Số lần thử một bài lỗi ở chế độ `--daily`. Ở mọi chế độ, trang vẫn không có tiêu đề/thân bài sau ngần này lần đọc được xếp `not-article` |
 | `BROWSER_RECYCLE_ARTICLES` | `300` | Khởi động lại trình duyệt sau N bài đọc bằng trình duyệt; `0` để tắt |
 | `CAPTCHA_PAUSE_MS` | `120000` | Thời gian chờ xác thực CAPTCHA thủ công; `0` để bỏ qua |
 | `CAPTCHA_MAX_PER_RUN` | `2` | Số CAPTCHA không giải được trước khi tắt tìm Web cho phần còn lại của lượt chạy |
@@ -229,12 +229,34 @@ Xem nhanh bằng `npm.cmd run status` hoặc mở bằng công cụ SQLite bất
 
 CSV luôn dựng lại được từ store bằng `npm.cmd run export`.
 
+Export bỏ site rác đã duyệt trong `lists/junk-sites.csv` (và `excludeDomains` cũ của profile, nếu có), luôn giữ báo chính thống đã duyệt trong `lists/press-sites.csv`. Profile có `localPress` (ví dụ `{ domainSuffixes: ['.vn'] }`) chỉ giữ báo trong nước: tên miền có đuôi đó, báo chính thống trong list, hoặc tên miền khác nhưng bài viết bằng tiếng Việt (từ 10% chữ cái có dấu riêng của tiếng Việt). Báo nước ngoài bị loại.
+
+## QC danh sách site rác và báo chính thống
+
+Hai file CSV trong `lists/` (mở bằng Excel/Google Sheets, lưu lại dạng **CSV UTF-8**):
+
+| File | Dùng để |
+| --- | --- |
+| `lists/junk-sites.csv` | Site rác: link của site đã duyệt bị bỏ qua **trước khi tải** (không giải mã, không mở trình duyệt) và bị loại khi export. URL bị bỏ qua có trạng thái `excluded` trong store |
+| `lists/press-sites.csv` | Báo chính thống: không bao giờ bị coi là rác, luôn được giữ khi export (kể cả tên miền không có đuôi .vn), được tải trước trong hàng chờ |
+
+Cột: `domain` (một domain khớp cả tên miền con), `status`, `category`, `scope` (chỉ file rác: `all` hoặc tên profile, ví dụ trang riêng của một hãng), `reason`, `evidence` (số liệu lúc đề xuất), `source` (`seed`/`user`/`discovery`), `added_at` (ngày thêm), `updated_at` (ngày cập nhật gần nhất).
+
+- **Focus**: chỉ dòng `status = approved` có tác dụng. Dòng tự thêm tay để trống `status` cũng được tính là `approved`.
+- **Discovery**: sau mỗi lượt `crawl`/`enrich`/`start` (hoặc `npm.cmd run domains`), crawler xem các site trong store chưa có trong hai file và thêm dòng `status = candidate`:
+  - rác: `non-press` (đăng nhập, app store, từ điển, mua sắm), `brand-owned` (tên miền chứa tên hãng của profile), `foreign` (không có đuôi của `localPress` và tiêu đề không phải tiếng Việt), `unreadable` (từ 3 link, ít nhất 80% không đọc được, chưa có bài nào được nhận; có thể là báo thật mà crawler đọc lỗi);
+  - báo: tiếng Việt, từ 3 bài đọc được hoặc có bài được nhận, dưới 30% link lỗi.
+- **QC**: đổi `candidate` thành `approved` (dùng) hoặc `rejected` (sai; discovery không đề xuất lại). Discovery không bao giờ sửa dòng `approved`/`rejected`; với dòng `candidate` nó chỉ cập nhật `evidence` và `updated_at`.
+- Bỏ một site khỏi list rác (xoá dòng hoặc đổi sang `rejected`): lượt crawl sau đưa các link `excluded` của site đó về hàng chờ.
+- Thư mục list có thể đổi bằng biến môi trường `DOMAIN_LISTS_DIR`.
+
 ## Cấu trúc thư mục
 
 ```text
 profiles/                     Profile: brand, báo, truy vấn ngành, rule nhận diện
+lists/                        Site rác và báo chính thống (CSV để QC)
 src/
-  index.js                    CLI: all | crawl | enrich | export | import | status
+  index.js                    CLI: all | crawl | enrich | export | import | status | domains
   config/                     Nạp/kiểm tra profile, selector Google, luật cùng bài
   crawler/plan.js             Kế hoạch theo tháng, báo/năm, truy vấn ngành
   crawler/run.js              Phase 1: tìm kiếm, tải mỗi URL một lần, lưu store
@@ -245,7 +267,9 @@ src/
   crawler/article.js          Trích xuất tiêu đề, thân bài, ngày, metadata; nhánh trình duyệt
   crawler/browser.js          Chromium và phiên Google
   crawler/browserSession.js   Khởi động khi cần, khởi động lại định kỳ
-  crawler/sources.js          Nguồn bị chặn, trang danh mục
+  crawler/sources.js          Nguồn bị chặn, trang danh mục, phạm vi báo trong nước
+  config/domainLists.js       Đọc/ghi lists/*.csv (site rác, báo chính thống)
+  domains/discover.js         Đề xuất site rác / báo mới để QC
   enrich/enrich.js            Phase 2: phân loại, tin ngành, đăng lại, truy vấn nhiễu
   store/db.js                 Store SQLite, khoá tiến trình
   store/importLegacy.js       Nhập checkpoint/CSV của bản cũ

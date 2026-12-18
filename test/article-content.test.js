@@ -51,3 +51,16 @@ test('publish date is read from malformed JSON-LD before falling back to page te
     await browser.close();
   }
 });
+
+test('inline scripts and styles are not page text on a static page', async () => {
+  const { createStaticPage } = require('../src/crawler/httpFetch');
+  const { extractPublishDate } = require('../src/parser/dateParser');
+  const { isCaptchaPage } = require('../src/crawler/captcha');
+  const html = '<html><head><title>Bài viết về bảo hiểm nhân thọ</title></head><body>' +
+    '<script>window.cfg = { build: "2020-01-01", widget: "unusual traffic" };</script><style>.x{}</style>' +
+    '<p>Hà Nội, ngày 15 tháng 3 năm 2024. Nội dung bài viết.</p></body></html>';
+  const page = createStaticPage(html, 'https://example.vn/bai-viet');
+  assert.equal(await page.evaluate(() => document.body.innerText), 'Hà Nội, ngày 15 tháng 3 năm 2024. Nội dung bài viết.');
+  assert.match(await extractPublishDate(page, 'https://example.vn/bai-viet'), /^2024-03-1[45]/);
+  assert.equal(await isCaptchaPage(page), false);
+});

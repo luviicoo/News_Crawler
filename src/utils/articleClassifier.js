@@ -37,7 +37,24 @@ function getClassifierConfig(env = process.env) {
   };
 }
 
+// Article bodies (up to 64 KB) are normalised many times per classification:
+// once per tracked brand and rule. Recent long inputs are remembered.
+const NORMALIZE_CACHE_MIN_CHARS = 500;
+const NORMALIZE_CACHE_SIZE = 32;
+const normalizeCache = new Map();
+
 function normalizeText(value) {
+  const text = String(value || '');
+  if (text.length < NORMALIZE_CACHE_MIN_CHARS) return normalizeUncached(text);
+  const cached = normalizeCache.get(text);
+  if (cached !== undefined) return cached;
+  const result = normalizeUncached(text);
+  normalizeCache.set(text, result);
+  if (normalizeCache.size > NORMALIZE_CACHE_SIZE) normalizeCache.delete(normalizeCache.keys().next().value);
+  return result;
+}
+
+function normalizeUncached(value) {
   return String(value || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')

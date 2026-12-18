@@ -146,6 +146,12 @@ test('a throttle slows later decodes and is remembered by the next run', async t
   assert.equal(requests, 0);
   const later = createGoogleNewsDecoder({ now: () => clock + 61000, stateFile, minIntervalMs: 1000 });
   assert.equal(later.isThrottled(), false);
+  assert.equal(later.intervalMs(), 2000);
+  // The slow pace halves for every calm hour after the throttle ended.
+  const calm = createGoogleNewsDecoder({ now: () => clock + 61000 + 30 * 60000, stateFile, minIntervalMs: 500 });
+  assert.equal(calm.intervalMs(), Math.round(2000 / Math.SQRT2));
+  const nextDay = createGoogleNewsDecoder({ now: () => clock + 61000 + 24 * 3600000, stateFile, minIntervalMs: 500 });
+  assert.equal(nextDay.intervalMs(), 500);
 });
 
 test('throttled Google News links are deferred instead of opened in the browser', async () => {

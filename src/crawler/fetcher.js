@@ -42,9 +42,14 @@ function createArticleFetcher({
   };
   // Browser tabs are far heavier than HTTP requests (ARTICLE_CONCURRENCY).
   const browserLimit = pLimit(Math.max(1, browserConcurrency));
-  const stats = { http: 0, browser: 0, decoded: 0, decodeFallback: 0, deferred: 0 };
+  const stats = { http: 0, browser: 0, decoded: 0, decodeFallback: 0, deferred: 0, excluded: 0 };
 
-  async function fetchArticle(url, { rssPublishDate = '', ensureBrowser: ensure = ensureBrowser } = {}) {
+  /**
+   * @param {object} [options]
+   * @param {(url:string) => string} [options.skipTarget] reason when the publisher
+   *   link (after Google News decoding) must not be read, e.g. an approved junk site
+   */
+  async function fetchArticle(url, { rssPublishDate = '', ensureBrowser: ensure = ensureBrowser, skipTarget = () => '' } = {}) {
     const viaBrowser = (target, date, why) => browserLimit(async () => {
       // A publisher whose CAPTCHA was not solved this run is not opened again until the next run.
       if (isSiteSkipped(target)) {
@@ -74,6 +79,13 @@ function createArticleFetcher({
       }
       stats.decoded++;
       target = resolveGoogleRedirect(decoded) || decoded;
+    }
+    // Junk sites are skipped before any request or browser tab is spent on them.
+    const skipped = isGoogleNewsWrapperUrl(target) ? '' : skipTarget(target);
+    if (skipped) {
+      stats.excluded++;
+      return { finalUrl: target, articleTitle: '', articleText: '', publishDate: null, excluded: skipped,
+        error: skipped, canonicalUrl: '', ogUrl: '', alternateUrls: [] };
     }
     const response = await domainLimit(target)(() => fetchHtml(target, { timeoutMs, fetchImpl }));
     // PDFs, images and other files are not articles; the browser cannot read them either.

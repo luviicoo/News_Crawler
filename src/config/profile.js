@@ -33,6 +33,13 @@ function validateProfile(profile, file) {
   }
   if (!isStringList(profile.excludePhrases || [])) fail('"excludePhrases" must be a list of strings');
   if (!isStringList(profile.captchaDomains || [])) fail('"captchaDomains" must be a list of domains or suffixes such as .vn');
+  if (!isStringList(profile.excludeDomains || []) || (profile.excludeDomains || []).some(domain => !DOMAIN.test(domain))) {
+    fail('"excludeDomains" must be a list of domains such as japantimes.co.jp');
+  }
+  if (profile.localPress !== undefined && (typeof profile.localPress !== 'object' || !profile.localPress ||
+    !isStringList(profile.localPress.domainSuffixes || []))) {
+    fail('"localPress" must be an object with "domainSuffixes" such as [\'.vn\']');
+  }
   const topic = profile.topic || {};
   for (const key of ['keywords', 'negativeTitleKeywords', 'queries']) {
     if (!isStringList(topic[key] || [])) fail(`"topic.${key}" must be a list of strings`);

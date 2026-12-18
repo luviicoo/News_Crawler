@@ -71,7 +71,6 @@ function readSavedState() {
 let _browser       = null;
 let _googleContext = null; // 1 context dùng chung → giữ cookies qua các query
 let _googlePage    = null; // 1 tab tái sử dụng cho Google searches
-let _isHeadless    = false;
 let _verificationQueue = Promise.resolve();
 let _verificationBrowser = null;
 let _verificationGeneration = 0;
@@ -85,7 +84,6 @@ async function launchBrowser({ managedSignals = false } = {}) {
 
   const headless = true;
   _managedSignals = managedSignals;
-  _isHeadless = Boolean(headless);
   log.debug(`Launching Chromium stealth (headless=${headless}) …`);
 
   _browser = await chromiumExtra.launch({
@@ -216,16 +214,6 @@ async function saveGoogleSession() {
   }
 }
 
-/**
- * Xoá file session (dùng khi muốn bắt đầu lại từ đầu).
- */
-function clearGoogleSession() {
-  if (fs.existsSync(STATE_FILE)) {
-    fs.unlinkSync(STATE_FILE);
-    log.info('Google session cleared.');
-  }
-}
-
 // ─── Google tab (tái sử dụng) ─────────────────────────────────────────────────
 
 async function getGooglePage() {
@@ -248,10 +236,6 @@ async function closeArticlePage(page) {
   } catch (_) {}
 }
 
-// Backward compat (dùng bởi article.js cũ)
-async function newPage()      { return newArticlePage(); }
-async function closePage(p)   { return closeArticlePage(p); }
-
 // ─── Shutdown ─────────────────────────────────────────────────────────────────
 
 async function closeBrowser() {
@@ -261,22 +245,15 @@ async function closeBrowser() {
     await saveGoogleSession();
     await _browser.close();
     _browser = _googleContext = _googlePage = null;
-    _isHeadless = false;
     log.debug('Browser closed.');
   }
-}
-
-function isHeadlessMode() {
-  return _isHeadless;
 }
 
 module.exports = {
   launchBrowser,
   closeBrowser,
-  isHeadlessMode,
   getGooglePage,
   saveGoogleSession,
-  clearGoogleSession,
   verifyInPopup,
   verifySite: siteGate.verifySite,
   isSiteSkipped: siteGate.isSkipped,
@@ -284,8 +261,6 @@ module.exports = {
   setCaptchaDomains: siteGate.setPromptDomains,
   newArticlePage,
   closeArticlePage,
-  newPage,
-  closePage,
   buildUserAgent,
   filterGoogleState,
 };

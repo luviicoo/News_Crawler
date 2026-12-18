@@ -58,6 +58,14 @@ module.exports = {
   // mọi tên miền đuôi .vn). Trang khác gặp CAPTCHA bị bỏ qua đến hết lượt. Bỏ trống = mọi trang.
   // captchaDomains: ['.vn'],
 
+  // (Không bắt buộc) Chỉ lấy báo trong nước khi export: tên miền có đuôi trong
+  // domainSuffixes, hoặc tên miền khác nhưng bài viết bằng tiếng Việt.
+  // localPress: { domainSuffixes: ['.vn'] },
+  // Site rác (loại trước khi tải và khi export) và báo chính thống nằm trong
+  // lists/junk-sites.csv và lists/press-sites.csv. Site chỉ là rác với profile
+  // này: ghi tên profile vào cột scope. `excludeDomains: [...]` ở đây vẫn được
+  // hỗ trợ (chỉ áp dụng khi export) nhưng nên dùng file list để QC được.
+
   // (Không bắt buộc) Dấu hiệu bài PR/tài trợ riêng của ngành hoặc báo, thêm vào
   // bộ mẫu chung (nhãn "Thông tin doanh nghiệp", "Nội dung tài trợ", URL /tai-tro/...).
   // labels: so khớp không dấu với breadcrumb, chuyên mục, tag, câu đầu/cuối bài.

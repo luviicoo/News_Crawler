@@ -512,3 +512,102 @@ test('social networks and job boards are not press sources', () => {
     assert.equal(isBlocked(url), false, url);
   }
 });
+
+test('a localPress profile keeps domestic press and drops foreign publishers and excluded domains', () => {
+  const { isOutOfScope } = require('../src/crawler/sources');
+  const profile = { localPress: { domainSuffixes: ['.vn'] }, excludeDomains: ['japantimes.co.jp'] };
+  const vi = 'Bảo hiểm nhân thọ ra mắt sản phẩm mới cho khách hàng Việt Nam';
+  const en = 'Life insurer launches a new product for customers in Vietnam';
+  assert.equal(isOutOfScope(profile, { url: 'https://theinvestor.vn/a', domain: 'theinvestor.vn', text: en }), false);
+  assert.equal(isOutOfScope(profile, { url: 'https://baomoi.com/a', domain: 'baomoi.com', text: vi }), false);
+  assert.equal(isOutOfScope(profile, { url: 'https://www.afr.com/a', domain: 'afr.com', text: en }), true);
+  assert.equal(isOutOfScope(profile, { url: 'https://www.japantimes.co.jp/a', domain: 'japantimes.co.jp', text: vi }), true);
+  assert.equal(isOutOfScope({}, { url: 'https://www.afr.com/a', domain: 'afr.com', text: en }), false);
+});
+
+test('approved junk sites are excluded without being read, come back when taken off the list, and press sites are read first', async t => {
+  const { JUNK_COLUMNS, PRESS_COLUMNS, writeList, loadDomainLists } = require('../src/config/domainLists');
+  const options = setup(t);
+  options.plan = options.plan.filter(task => task.channel === 'rss').slice(0, 1);
+  options.concurrency = 1;
+  const row = (domain, status = 'approved') => ({ domain, status, category: 'spam', scope: 'all', source: 'seed',
+    added_at: '2026-12-18', updated_at: '2026-12-18' });
+  const junkFile = path.join(options.dir, 'junk-sites.csv');
+  writeList(junkFile, JUNK_COLUMNS, [row('junk.com')]);
+  writeList(path.join(options.dir, 'press-sites.csv'), PRESS_COLUMNS, [row('press.vn')]);
+  options.domainLists = loadDomainLists({ dir: options.dir, profileName: profile.name });
+  const site = domain => ({ title: 'Thị trường bảo hiểm nhân thọ', url: `https://${domain}/a`, publisherDomain: domain });
+  const read = [];
+  const deps = { launchBrowser: async () => {}, closeBrowser: async () => {},
+    searchRss: async () => [site('other.vn'), site('junk.com'), site('press.vn'), card('decoded')],
+    fetchArticle: async (url, { skipTarget }) => {
+      // A Google News link that decodes to a junk site is skipped by the fetcher.
+      if (url.endsWith('/decoded') && skipTarget('https://news.junk.com/real')) {
+        return { finalUrl: 'https://news.junk.com/real', excluded: skipTarget('https://news.junk.com/real') };
+      }
+      read.push(url);
+      return article(url);
+    },
+  };
+  await runCrawl(options, deps);
+  assert.deepEqual(read, ['https://press.vn/a', 'https://other.vn/a']);
+  const statusOf = url => options.store.sql('SELECT status, last_error FROM discovered_urls WHERE url = ?').get(url);
+  assert.deepEqual({ ...statusOf('https://junk.com/a') }, { status: 'excluded', last_error: 'Junk site list: junk.com (spam)' });
+  assert.equal(statusOf('https://example.vn/decoded').status, 'excluded');
+  // The user rejects junk.com in QC: its links are read on the next run.
+  writeList(junkFile, JUNK_COLUMNS, [row('junk.com', 'rejected')]);
+  options.domainLists = loadDomainLists({ dir: options.dir, profileName: profile.name });
+  options.refresh = true;
+  deps.fetchArticle = async url => { read.push(url); return article(url); };
+  await runCrawl(options, deps);
+  assert.ok(read.includes('https://junk.com/a'));
+  assert.equal(statusOf('https://junk.com/a').status, 'fetched');
+});
+
+test('a page that still shows no article after the retry limit becomes not-article in historical runs', async t => {
+  const options = setup(t);
+  options.plan = options.plan.filter(task => task.channel === 'rss').slice(0, 1);
+  options.maxAttempts = 2;
+  options.refresh = true;
+  const deps = { launchBrowser: async () => {}, closeBrowser: async () => {},
+    searchRss: async () => [card('tag-page')],
+    fetchArticle: async url => article(url, { articleText: 'Trang tag.' }) };
+  const statusOf = () => options.store.sql('SELECT status, attempts, last_error FROM discovered_urls').get();
+  await runCrawl(options, deps);
+  assert.deepEqual([statusOf().status, statusOf().attempts], ['content-unverified', 1]);
+  await runCrawl(options, deps);
+  assert.deepEqual({ ...statusOf() }, { status: 'not-article', attempts: 2, last_error: 'No article title/body after 2 reads' });
+});
+
+test('links found only by noisy searches are read only when their search title looks relevant', async t => {
+  const options = setup(t);
+  const { store } = options;
+  const [noisyTask, otherTask] = options.plan.filter(task => task.channel === 'rss' && task.kind === 'publisher-year')
+    .concat(options.plan.filter(task => task.channel === 'rss' && task.kind === 'monthly')).slice(0, 2);
+  // History: the noisy search found 20 articles that enrich rejected.
+  const old = { ...noisyTask, id: 'old-noisy', dateRange: { from: '2023-01-01', to: '2023-12-31' } };
+  const history = [...Array(20).keys()].map(i => ({ url: `https://example.vn/old-${i}`, urlKey: `https://example.vn/old-${i}`,
+    title: 'Tin không liên quan', publisherDomain: 'example.vn' }));
+  store.recordQueryResult(old, profile.name, { status: 'done' }, history);
+  for (const [i, item] of history.entries()) {
+    store.saveArticle({ articleId: `old_${i}`, url: item.url, publisherDomain: 'example.vn', title: 'Tin không liên quan', body: 'x' });
+    store.updateUrl(item.urlKey, { status: 'fetched', articleId: `old_${i}` });
+    store.saveLabel(`old_${i}`, profile.name, { relevance: 'rejected', enrichVersion: 'v2' });
+  }
+  options.plan = [noisyTask, otherTask];
+  const read = [];
+  const site = (name, title) => ({ title, url: `https://example.vn/${name}`, publisherDomain: 'example.vn' });
+  const deps = { launchBrowser: async () => {}, closeBrowser: async () => {},
+    looksRelevant: title => /Prudential/.test(title),
+    searchRss: async query => (query === noisyTask.query
+      ? [site('relevant', 'Prudential Việt Nam ra mắt sản phẩm'), site('banner', 'Lễ hội thiết kế sáng tạo'), site('both', 'Tin thời tiết')]
+      : [site('both', 'Tin thời tiết')]),
+    fetchArticle: async url => { read.push(url); return article(url); } };
+  const result = await runCrawl(options, deps);
+  assert.deepEqual(read.sort(), ['https://example.vn/both', 'https://example.vn/relevant']);
+  assert.equal(result.filtered_noise, 1);
+  assert.equal(result.noisy_queries, 1);
+  const banner = store.sql("SELECT status, last_error FROM discovered_urls WHERE url = 'https://example.vn/banner'").get();
+  assert.equal(banner.status, 'filtered');
+  assert.match(banner.last_error, /mostly unrelated/);
+});

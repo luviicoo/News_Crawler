@@ -35,27 +35,6 @@ function sleep(min = 800, max = 2000) {
   return new Promise((r) => setTimeout(r, randInt(min, max)));
 }
 
-function formatGoogleDate(value) {
-  const text = String(value || '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return '';
-  const [year, month, day] = text.split('-');
-  return `${month}/${day}/${year}`;
-}
-
-function buildNewsDateFilter(dateRange) {
-  if (!dateRange || !dateRange.from || !dateRange.to) {
-    return 'qdr:w';
-  }
-
-  const formattedFrom = formatGoogleDate(dateRange.from);
-  const formattedTo = formatGoogleDate(dateRange.to);
-  if (!formattedFrom || !formattedTo) {
-    return 'qdr:w';
-  }
-
-  return `cdr:1,cd_min:${formattedFrom},cd_max:${formattedTo}`;
-}
-
 function describeNewsDateFilter(dateRange) {
   if (!dateRange || !dateRange.from || !dateRange.to) {
     return 'Past week';
@@ -173,7 +152,11 @@ async function fetchRssWithRetry(rssUrl, shouldStop = () => false) {
   }
 }
 
-async function searchGoogleNewsRss(query, dateRange, { shouldStop = () => false, pause = async () => {} } = {}) {
+/**
+ * @param {object} [options]
+ * @param {boolean} [options.split=true] bisect a saturated feed (100 results) into smaller windows
+ */
+async function searchGoogleNewsRss(query, dateRange, { shouldStop = () => false, pause = async () => {}, split = true } = {}) {
   if (shouldStop()) throw new Error('RSS search interrupted; resume from checkpoint');
   const rssQuery = buildRssQuery(query, dateRange);
   if (!rssQuery) {
@@ -215,6 +198,7 @@ async function searchGoogleNewsRss(query, dateRange, { shouldStop = () => false,
   // A saturated feed can hide older results. Bisect long date windows and
   // retain the parent results as well, since rankings can differ by window.
   const span = dateRange && (Date.parse(dateRange.to) - Date.parse(dateRange.from)) / 86400000;
+  if (cards.length >= 100 && span > 0 && !split) return cards;
   if (cards.length >= 100 && span > 0) {
     const midpoint = addDays(dateRange.from, Math.floor(span / 2));
     log.issue('rss-split', 'RSS result limits require smaller date windows',
@@ -241,11 +225,9 @@ const searchStats = {
   saturatedDayQueries: [],
   rssQueries: 0,
   browserQueries: 0,
-  browserZeroQueries: [],     // query fallback trình duyệt trả 0 bài
   selectorSuspectQueries: [], // trang có kết quả nhưng selector không bắt được bài
   captchaSolved: 0,
   captchaBlockedQueries: [],  // query bị bỏ vì CAPTCHA không được giải
-  browserSkippedQueries: [],  // query bỏ qua vì fallback đã bị tắt sau nhiều CAPTCHA
 };
 let browserSearchDisabled = false;
 
@@ -260,11 +242,9 @@ function resetSearchStats() {
   searchStats.saturatedDayQueries = [];
   searchStats.rssQueries = 0;
   searchStats.browserQueries = 0;
-  searchStats.browserZeroQueries = [];
   searchStats.selectorSuspectQueries = [];
   searchStats.captchaSolved = 0;
   searchStats.captchaBlockedQueries = [];
-  searchStats.browserSkippedQueries = [];
   browserSearchDisabled = false;
 }
 
@@ -317,132 +297,6 @@ async function ensureNoCaptcha(page, query) {
   return false;
 }
 
-// ─── Card extraction ──────────────────────────────────────────────────────────
-
-async function extractArticleCards(page) {
-  await sleep(800, 1500);
-
-  let results = [];
-
-  // Strategy 1: đọc DOM trong page context, selector lấy từ config/googleSelectors.json
-  try {
-    const raw = await page.evaluate((selectors) => {
-      function cleanText(value) {
-        return String(value || '').replace(/\s+/g, ' ').trim();
-      }
-
-      function findCardContainer(el, maxLevels = 8) {
-        let node = el;
-        for (let i = 0; i < maxLevels; i++) {
-          if (!node.parentElement) break;
-          node = node.parentElement;
-          if (
-            selectors.cardContainerAttributes.some((attr) => node.hasAttribute(attr)) ||
-            node.getAttribute('role') === 'article' ||
-            node.tagName === 'ARTICLE'
-          ) return node;
-        }
-        // fallback: 5 cấp cha
-        node = el;
-        for (let i = 0; i < 5; i++) {
-          if (!node.parentElement) break;
-          node = node.parentElement;
-        }
-        return node;
-      }
-
-      function findPublisher(container) {
-        for (const sel of selectors.publisher) {
-          try {
-            const el = container.querySelector(sel);
-            if (el) {
-              const text = el.textContent?.trim().split('·')[0].trim();
-              if (text && text.length > 0 && text.length < 80) return text;
-            }
-          } catch (_) {}
-        }
-        return '';
-      }
-
-      function findHeadline(container, anchor) {
-        for (const sel of selectors.headline) {
-          try {
-            const el = container.querySelector(sel);
-            const text = cleanText(el?.textContent);
-            if (text.length >= 12) return text;
-          } catch (_) {}
-        }
-
-        const ariaLabel = cleanText(anchor.getAttribute('aria-label'));
-        if (ariaLabel.length >= 12) return ariaLabel;
-
-        return cleanText(anchor.textContent);
-      }
-
-      const seen = new Set();
-      const items = [];
-      const root = selectors.resultsRoot
-        .map((sel) => document.querySelector(sel))
-        .find(Boolean) || document.body;
-
-      for (const a of root.querySelectorAll('a[href]')) {
-        const href = a.href || '';
-        if (
-          !href ||
-          href.startsWith('#') ||
-          href.startsWith('javascript:') ||
-          /google\.(com|com\.vn|vn)\/(?!url\?q=)/.test(href) ||
-          seen.has(href)
-        ) continue;
-
-        const container = findCardContainer(a);
-        const title = findHeadline(container, a);
-        if (!title || title.length < 15) continue;
-
-        seen.add(href);
-        items.push({ title, href, publisher: findPublisher(container) });
-      }
-      return items;
-    }, SELECTORS);
-
-    for (const { title, href, publisher } of raw) {
-      const url = resolveGoogleRedirect(href);
-      if (!url || url.startsWith('https://www.google.com')) continue;
-      const publisherDomain = publisher
-        ? publisher.split('·')[0].trim()
-        : extractHostname(url);
-      results.push({ title, url, publisherDomain });
-    }
-  } catch (err) {
-    log.debug(`Card extraction strategy 1 failed: ${err.message}`);
-  }
-
-  // Strategy 2: fallback, không phụ thuộc selector card
-  if (results.length === 0) {
-    log.debug('Strategy 1 got 0 results, trying fallback...');
-    try {
-      const links = await page.evaluate((rootSelectors) => {
-        const root = rootSelectors.map((sel) => document.querySelector(sel)).find(Boolean) || document.body;
-        return Array.from(root.querySelectorAll('a[href]:not([href^="#"]):not([href^="javascript"])'))
-          .filter((a) => a.href && !/google\.(com|vn)\/(?!url\?q=)/.test(a.href))
-          .map((a) => ({ title: (a.textContent || '').trim(), href: a.href }));
-      }, SELECTORS.resultsRoot);
-      const seen = new Set();
-      for (const { title, href } of links) {
-        if (!title || title.length < 20) continue;
-        const url = resolveGoogleRedirect(href);
-        if (!url || seen.has(url)) continue;
-        seen.add(url);
-        results.push({ title, url, publisherDomain: extractHostname(url) });
-      }
-    } catch (err) {
-      log.debug(`Card extraction strategy 2 failed: ${err.message}`);
-    }
-  }
-
-  return results;
-}
-
 // ─── Selector health ──────────────────────────────────────────────────────────
 
 /**
@@ -487,147 +341,6 @@ async function diagnoseZeroResults(page, query) {
     `[SELECTOR] Google selectors may be outdated for "${query}": ${reason}. ` +
     `Update src/config/googleSelectors.json${snapshot ? `; page saved to ${snapshot}` : ''}.`
   );
-}
-
-// ─── Main ─────────────────────────────────────────────────────────────────────
-
-/**
- * Chạy một Google News query và trả về danh sách article cards.
- *
- * Ưu tiên Google News RSS (không CAPTCHA, không selector). Chỉ khi RSS lỗi hoặc
- * trả 0 bài mới dùng Google Search trên trình duyệt (tab tái sử dụng).
- */
-async function searchGoogleNews(brand, query, options = {}) {
-  const PAGE_TIMEOUT = parseInt(process.env.PAGE_TIMEOUT || '30000', 10);
-  const dateRange = options.dateRange || null;
-  const newsDateFilter = buildNewsDateFilter(dateRange);
-  const newsDateFilterLabel = describeNewsDateFilter(dateRange);
-
-  log.start(brand, query);
-
-  try {
-    const rssCards = await searchGoogleNewsRss(query, dateRange);
-    if (rssCards.length > 0) {
-      log.found(rssCards.length, query);
-      log.debug(`Using RSS results for "${query}"`);
-      return rssCards;
-    }
-    log.debug(`RSS returned 0 results for "${query}", falling back to browser search.`);
-  } catch (err) {
-    log.issue('rss-search-fallback', 'RSS searches need the browser fallback', `RSS search failed for "${query}": ${err.message}`);
-  }
-
-  if (browserSearchDisabled) {
-    searchStats.browserSkippedQueries.push(query);
-    log.debug(`Browser fallback disabled after repeated CAPTCHA; skipping "${query}".`);
-    return [];
-  }
-
-  searchStats.browserQueries++;
-
-  // Lấy tab Google dùng chung (tạo mới nếu lần đầu, tái dùng nếu đã có)
-  const page = await getGooglePage();
-  page.setDefaultTimeout(PAGE_TIMEOUT);
-
-  try {
-    // ── Bước 1: Đảm bảo đang ở google.com, accept consent nếu cần ──────────
-    const currentUrl = page.url();
-    if (!currentUrl.includes('google.com')) {
-      await page.goto('https://www.google.com', {
-        waitUntil: 'domcontentloaded',
-        timeout: PAGE_TIMEOUT,
-      });
-      await acceptConsent(page);
-      await sleep(800, 1500);
-    }
-    if (!(await ensureNoCaptcha(page, query))) return [];
-
-    // ── Bước 2: Xoá search box và gõ query (giống người dùng thật) ──────────
-    const searchBox = page.locator(SELECTORS.searchBox).first();
-
-    // Nếu đang ở trang kết quả trước → click vào search box để focus
-    try {
-      await searchBox.click({ timeout: 3000 });
-    } catch (_) {
-      // Nếu không có search box (trang chủ ẩn) → navigate về trang chủ
-      await page.goto('https://www.google.com', { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
-      await acceptConsent(page);
-      await sleep(500, 1000);
-    }
-
-    await searchBox.fill(''); // xoá query cũ
-    await sleep(200, 500);
-
-    // Gõ từng ký tự với delay ngẫu nhiên → trông như người thật gõ
-    await searchBox.pressSequentially(query, { delay: randInt(50, 120) });
-    await sleep(400, 800);
-    await searchBox.press('Enter');
-    await page.waitForLoadState('domcontentloaded', { timeout: PAGE_TIMEOUT });
-    await sleep(1000, 2000);
-
-    if (!(await ensureNoCaptcha(page, query))) return [];
-
-    // ── Bước 3: Chuyển sang tab News + filter Past week qua URL param ────────
-    // Lấy URL hiện tại sau khi search → inject tbm=nws (News) + tbs=qdr:w (Past week)
-    let searchResultUrl;
-    try {
-      searchResultUrl = new URL(page.url());
-    } catch (_) {
-      // Nếu URL không hợp lệ vì lý do nào đó, build lại từ query
-      searchResultUrl = new URL('https://www.google.com/search');
-      searchResultUrl.searchParams.set('q', query);
-    }
-    searchResultUrl.searchParams.set('tbm', 'nws');
-    searchResultUrl.searchParams.set('tbs', newsDateFilter);
-
-    const newsUrl = searchResultUrl.toString();
-    log.debug(`Navigating to News (${newsDateFilterLabel}): ${newsUrl}`);
-
-    await page.goto(newsUrl, {
-      waitUntil: 'domcontentloaded',
-      timeout: PAGE_TIMEOUT,
-    });
-    await sleep(1000, 2000);
-
-    if (!(await ensureNoCaptcha(page, query))) return [];
-
-    // Xác nhận đã vào đúng News tab + Past week filter
-    const finalUrl = page.url();
-    const decodedFinalUrl = decodeURIComponent(finalUrl);
-    const hasNewsTab   = finalUrl.includes('tbm=nws');
-    const hasExpectedDateFilter = decodedFinalUrl.includes(`tbs=${newsDateFilter}`);
-    if (!hasNewsTab || !hasExpectedDateFilter) {
-      log.debug(`Filter not applied correctly (url=${finalUrl}). Retrying…`);
-      // Thử lần 2 bằng cách navigate trực tiếp
-      const retryUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&tbm=nws&tbs=${encodeURIComponent(newsDateFilter)}&hl=vi&gl=vn`;
-      await page.goto(retryUrl, { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
-      await sleep(1000, 2000);
-      if (!(await ensureNoCaptcha(page, query))) return [];
-    } else {
-      log.debug(`Filter confirmed: News tab + ${newsDateFilterLabel} ✓`);
-    }
-
-    // ── Bước 4: Extract cards ─────────────────────────────────────────────────
-    const cards = await extractArticleCards(page);
-
-    log.found(cards.length, query);
-    if (cards.length === 0) {
-      searchStats.browserZeroQueries.push(query);
-      log.debug(`Query "${query}" returned 0 results.`);
-      await diagnoseZeroResults(page, query);
-    }
-
-    // Lưu cookies sau mỗi search thành công → giảm CAPTCHA lần sau
-    await saveGoogleSession();
-
-    return cards;
-
-  } catch (err) {
-    log.issue('google-news-search-failed', 'Some Google News searches failed',
-      `searchGoogleNews failed for "${query}": ${err.message}`);
-    return [];
-    // Không đóng page — tab dùng chung, chỉ đóng khi closeBrowser()
-  }
 }
 
 // Newer Google result pages link to /goto?url=<opaque token> instead of the
@@ -713,5 +426,5 @@ async function searchGoogleWeb(brand, query, { dateRange, maxPages = 5, shouldSt
   return { cards: [...cards.values()], truncated: Boolean(next), pages };
 }
 
-module.exports = { searchGoogleNews, searchGoogleNewsRss, searchGoogleWeb, extractWebCards,
+module.exports = { searchGoogleNewsRss, searchGoogleWeb, extractWebCards,
   buildRssQuery, getSearchStats, resetSearchStats };

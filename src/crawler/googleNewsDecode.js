@@ -66,7 +66,10 @@ function parseBatchResponse(text) {
 
 const MAX_INTERVAL_MS = 10000;
 // Successful decodes in a row before the interval steps back toward its minimum.
-const SPEED_UP_AFTER = 200;
+const SPEED_UP_AFTER = 50;
+// A saved slow pace halves for every this long without a throttle, so a pace slowed
+// by a 429 days ago does not keep a new run at 10 s per link.
+const RECOVERY_HALF_LIFE_MS = 60 * 60000;
 
 /**
  * @param {string} [options.stateFile] JSON file that keeps the throttle and pace
@@ -92,6 +95,10 @@ function createGoogleNewsDecoder({ concurrency = 2, timeoutMs = 15000, fetchImpl
       throttledUntil = Number(saved.throttledUntil) || 0;
       nextCooldown = Math.min(Math.max(Number(saved.nextCooldown) || cooldownMs, cooldownMs), maxCooldownMs);
       intervalMs = Math.min(Math.max(Number(saved.intervalMs) || minIntervalMs, minIntervalMs), MAX_INTERVAL_MS);
+      const calmFor = now() - Math.max(throttledUntil, Number(saved.savedAt) || 0);
+      if (calmFor > 0 && intervalMs > minIntervalMs) {
+        intervalMs = Math.max(minIntervalMs, Math.round(intervalMs / 2 ** (calmFor / RECOVERY_HALF_LIFE_MS)));
+      }
       if (isThrottled()) {
         log.warn(`[URL] Google News still throttled from an earlier run; Google News links wait ${Math.ceil((throttledUntil - now()) / 60000)} min.`);
       }
@@ -102,7 +109,7 @@ function createGoogleNewsDecoder({ concurrency = 2, timeoutMs = 15000, fetchImpl
   function saveState() {
     if (!stateFile) return;
     try {
-      fs.writeFileSync(stateFile, JSON.stringify({ throttledUntil, nextCooldown, intervalMs }));
+      fs.writeFileSync(stateFile, JSON.stringify({ throttledUntil, nextCooldown, intervalMs, savedAt: now() }));
     } catch (err) {
       log.warn(`[URL] Could not save the Google News decoding state: ${err.message}`);
     }

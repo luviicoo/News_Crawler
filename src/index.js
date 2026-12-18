@@ -4,7 +4,7 @@
  * crawl-news: tìm bài (Google News RSS + Google Web), tải toàn văn vào store
  * SQLite (Phase 1), phân loại hãng/sentiment/tin ngành (Phase 2 enrich), xuất CSV.
  *
- *   node src/index.js [all|crawl|enrich|export|import|status] [options]
+ *   node src/index.js [all|crawl|enrich|export|import|status|domains] [options]
  *
  * Không có lệnh = all (crawl → enrich → export). Trình duyệt luôn chạy ẩn và chỉ
  * mở cửa sổ khi cần xác thực CAPTCHA.
@@ -28,9 +28,11 @@ const { runEnrich } = require('./enrich/enrich');
 const { exportCsv } = require('./output/export');
 const { openStore, acquireLock } = require('./store/db');
 const { importLegacy } = require('./store/importLegacy');
+const { getDomainLists } = require('./config/domainLists');
+const { discoverDomains } = require('./domains/discover');
 const log = require('./output/logger');
 
-const COMMANDS = new Set(['all', 'crawl', 'enrich', 'export', 'import', 'status']);
+const COMMANDS = new Set(['all', 'crawl', 'enrich', 'export', 'import', 'status', 'domains']);
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -171,6 +173,17 @@ function storeStatus(store) {
   };
 }
 
+/** Đề xuất site rác / báo chính thống mới vào lists/*.csv để người dùng QC. */
+function runDomainDiscovery(store, profile) {
+  const lists = getDomainLists({ profileName: profile.name });
+  const result = discoverDomains(store, profile, lists);
+  log.info(`Domain discovery: ${result.junk.added.length} new junk-site and ${result.press.added.length} new press-site candidates ` +
+    `(${result.junk.updated.length + result.press.updated.length} candidates updated) in ` +
+    `${path.relative(PROJECT_ROOT, lists.junkFile)}, ${path.relative(PROJECT_ROOT, lists.pressFile)}. ` +
+    'QC: set status to approved or rejected.');
+  return result;
+}
+
 async function main() {
   const options = parseArgs();
   const { profile, command } = options;
@@ -195,6 +208,15 @@ async function main() {
   if (command === 'status') {
     console.log(JSON.stringify(storeStatus(store), null, 2));
     store.close();
+    return;
+  }
+  if (command === 'domains') {
+    try {
+      const result = runDomainDiscovery(store, profile);
+      console.log(JSON.stringify(result, null, 2));
+    } finally {
+      store.close();
+    }
     return;
   }
   // One crawl/enrich/import per profile and store at a time.
@@ -228,6 +250,7 @@ async function main() {
       resetSearchStats();
       const result = await runCrawl({
         ...options, profileName: profile.name, plan, store, browserRecycleArticles,
+        domainLists: getDomainLists({ profileName: profile.name }),
         concurrency: envInt('HTTP_CONCURRENCY', 8, 1, 50),
         searchDelayMin: Number(process.env.SEARCH_DELAY_MIN || 3000),
         searchDelayMax: Number(process.env.SEARCH_DELAY_MAX || 6000),
@@ -244,7 +267,9 @@ async function main() {
         log.health(`WARN CAPTCHA not solved on ${skipped.join(', ')}; their articles stay pending for the next run.`);
       }
       log.info(`Crawl: ${result.fetched_this_run} new articles stored; page reads: ${result.fetch_methods.http || 0} over HTTP, ` +
-        `${result.fetch_methods.browser || 0} in the browser; ${result.fetched_articles} articles in this plan.`);
+        `${result.fetch_methods.browser || 0} in the browser; ${result.fetched_articles} articles in this plan; ` +
+        `${result.excluded_junk} links skipped as junk sites, ${result.filtered_noise} as search noise ` +
+        `(${result.noisy_queries} noisy searches).`);
       log.health(`Coverage: ${result.coverage_checks_complete ? 'planned checks finished' : 'INCOMPLETE'}; ${result.unresolved_queries.length} unfinished/limited queries; ${result.unresolved_articles.length} unverified articles; ${result.saturated_day_queries.length} saturated RSS day queries.`);
       if (options.daily) log.info(`Daily: ${result.abandoned_articles.length} articles given up after ${options.maxAttempts} attempts.`);
       incomplete = !result.coverage_checks_complete;
@@ -268,6 +293,14 @@ async function main() {
       for (const group of stats.noisy_queries) {
         log.debug(`Noisy query for ${group.brand || 'industry'} (${group.kind}): "${group.query}" — ${group.rejected} rejected, ` +
           `${group.accepted} accepted. Narrow it in profile ${profile.name}.`);
+      }
+    }
+
+    if (command === 'all' || command === 'crawl' || command === 'enrich') {
+      try {
+        runDomainDiscovery(store, profile);
+      } catch (err) {
+        log.warn(`Domain discovery failed: ${err.message}`);
       }
     }
 

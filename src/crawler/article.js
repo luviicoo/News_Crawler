@@ -322,8 +322,6 @@ async function extractArticle(page, finalUrl, { rssPublishDate = '', prSignals }
  */
 async function fetchArticle(url, { rssPublishDate = '', prSignals } = {}) {
   const PAGE_TIMEOUT = parseInt(process.env.PAGE_TIMEOUT || '30000', 10);
-  const ARTICLE_DELAY_MIN = parseInt(process.env.ARTICLE_DELAY_MIN || '500', 10);
-  const ARTICLE_DELAY_MAX = parseInt(process.env.ARTICLE_DELAY_MAX || '1500', 10);
   const failure = (finalUrl, error) => ({ finalUrl, publishDate: null, articleTitle: '', articleText: '', error, ...EMPTY_IDENTITY });
 
   log.fetch(url);
@@ -366,9 +364,8 @@ async function fetchArticle(url, { rssPublishDate = '', prSignals } = {}) {
       if (navigationResponse && navigationResponse.status() >= 400) {
         throw new Error(`Article HTTP ${navigationResponse.status()}: ${canonicalFinalUrl}`);
       }
-      const result = await extractArticle(page, canonicalFinalUrl, { rssPublishDate, prSignals });
-      await randomDelay(ARTICLE_DELAY_MIN, ARTICLE_DELAY_MAX);
-      return result;
+      // No pause here: it would only hold a browser slot after the page was read.
+      return await extractArticle(page, canonicalFinalUrl, { rssPublishDate, prSignals });
     } catch (err) {
       if (attempt < maxAttempts) {
         log.debug(`Retrying article (attempt ${attempt + 1}): ${url} — ${err.message}`);

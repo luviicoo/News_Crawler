@@ -11,12 +11,8 @@ const { extractPublishDate, formatDateVN, parseToISO } = require('../src/parser/
 const {
   buildHomepage,
   extractHostname,
-  isDuplicate,
-  markSeen,
   normalizeUrl,
-  resetSeenUrls,
   resolveGoogleRedirect,
-  seenCount,
 } = require('../src/parser/urlParser');
 const { createCsvWriter, slugify } = require('../src/output/artifacts');
 const { classifyArticle, normalizeText } = require('../src/utils/articleClassifier');
@@ -71,15 +67,8 @@ test('URL helpers unwrap, normalize and derive publisher values', () => {
 });
 
 test('URL deduplication shares URL normalization', () => {
-  resetSeenUrls();
-  markSeen('https://example.com/story?utm_source=newsletter');
-  assert.equal(isDuplicate('https://example.com/story'), true);
-  assert.equal(seenCount(), 1);
-  assert.equal(isDuplicate('https://example.com/story', 'AIA Viet Nam'), false);
-  markSeen('https://example.com/story', 'AIA Viet Nam');
-  assert.equal(isDuplicate('https://example.com/story', 'AIA Viet Nam'), true);
-  assert.equal(isDuplicate('https://example.com/story', 'FWD Viet Nam'), false);
-  resetSeenUrls();
+  const { buildArticleKey } = require('../src/parser/urlParser');
+  assert.equal(buildArticleKey('https://example.com/story?utm_source=newsletter'), buildArticleKey('https://example.com/story'));
 });
 
 test('text normalization preserves Vietnamese d-stroke as d', () => {
@@ -215,7 +204,7 @@ test('artifact module writes UTF-8 BOM CSV and creates stable slugs', async (con
 });
 
 test('article key treats language, AMP, mobile and configured slug-ID variants as one article', () => {
-  const { buildArticleKey, isDuplicate, markSeen } = require('../src/parser/urlParser');
+  const { buildArticleKey } = require('../src/parser/urlParser');
 
   const vn = buildArticleKey('https://www.prudential.com.vn/vn/tin-tuc/bai-viet-a/');
   assert.equal(buildArticleKey('https://prudential.com.vn/en/tin-tuc/bai-viet-a?lang=en'), vn);
@@ -236,11 +225,7 @@ test('article key treats language, AMP, mobile and configured slug-ID variants a
     buildArticleKey('https://vnexpress.net/bai-viet-4567890.html'),
     buildArticleKey('https://vnexpress.net/bai-viet-4567891.html')
   );
-
-  resetSeenUrls();
-  markSeen('https://site.vn/vn/a', 'AIA Viet Nam');
-  assert.equal(isDuplicate('https://site.vn/en/a', 'AIA Viet Nam'), true);
-  resetSeenUrls();
+  assert.equal(buildArticleKey('https://site.vn/en/a'), buildArticleKey('https://site.vn/vn/a'));
 });
 
 test('article registry merges same article across URLs but not on weak evidence', () => {

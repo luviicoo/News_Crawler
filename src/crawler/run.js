@@ -6,13 +6,16 @@
  * giữ (toàn văn + metadata); phân loại hãng/sentiment là việc của enrich.
  */
 
-const pLimit = require('p-limit');
+const { runPool } = require('../utils/pool');
 const { createArticleRegistry, normalizeTitle } = require('../parser/articleIdentity');
 const { normalizeUrl, extractHostname } = require('../parser/urlParser');
 const { RETRYABLE: RETRYABLE_STATUSES } = require('../store/db');
 const { isBlocked, isListing } = require('./sources');
+const { getDomainLists, junkReason, junkDomainOf } = require('../config/domainLists');
 const { createBrowserSession } = require('./browserSession');
 const { articleIdOf } = require('./googleNewsDecode');
+const { windows } = require('./plan');
+const { noisyQueryGroups } = require('../enrich/enrich');
 const { createHash } = require('crypto');
 const log = require('../output/logger');
 
@@ -27,7 +30,8 @@ async function runCrawl(options, deps) {
     webMaxPages = 5, searchDelayMin = 3000, searchDelayMax = 6000, rssDelayMin = 1000, rssDelayMax = 2000,
     daily = false, maxAttempts = 3, browserRecycleArticles = 300, runArgs = null,
     progressIntervalMs = 60000, shouldStop = () => false } = options;
-  const limit = pLimit(concurrency);
+  // Approved junk sites (lists/junk-sites.csv) are never read; press sites are read first.
+  const lists = options.domainLists || getDomainLists({ profileName });
   const processedThisRun = new Set();
   let fetchedThisRun = 0;
   const methods = { http: 0, browser: 0 };
@@ -38,6 +42,22 @@ async function runCrawl(options, deps) {
   for (const identity of store.articleIdentities()) registry.claim({ scope: 'all', ...identity });
 
   store.setRunPlan(plan.map(task => task.id));
+  // Searches whose finds were almost all rejected in earlier enrich runs (a brand in a
+  // publisher's site-wide banner): their links are read only when the search title
+  // looks relevant, unless another search found them too.
+  const noisy = new Set(deps.looksRelevant ? noisyQueryGroups(store, profileName).map(group => `${group.channel}|${group.query}`) : []);
+  const noisyOnly = urlKey => {
+    if (!noisy.size) return '';
+    const queries = store.queriesOfUrl(urlKey);
+    return queries.length && queries.every(query => noisy.has(`${query.channel}|${query.query}`)) ? queries[0].query : '';
+  };
+  if (noisy.size) {
+    const requeued = store.requeue('filtered', row => Boolean(noisyOnly(row.url_key)));
+    if (requeued) log.info(`[URL] ${requeued} links filtered as search noise were found by other searches and wait to be read.`);
+  }
+  // Links of a site the user took off the junk list are read again.
+  const unexcluded = store.resetExcluded(row => Boolean(junkReason(lists, junkDomainOf(row.last_error), row.url, row.publisher_domain)));
+  if (unexcluded) log.info(`[URL] ${unexcluded} links are no longer on the junk site list and wait to be read.`);
   const queryState = new Map();
   for (const task of plan) {
     const saved = store.getQuery(task.id);
@@ -70,6 +90,7 @@ async function runCrawl(options, deps) {
       updated_at: new Date().toISOString(), run_id: runId, mode: daily ? 'daily' : 'historical', dateRange,
       planned_queries: plan.length, query_statuses: queryStatuses, url_statuses: urlStatuses,
       fetched_articles: urlStatuses.fetched || 0, fetched_this_run: fetchedThisRun, fetch_methods: { ...methods },
+      filtered_noise: urlStatuses.filtered || 0, excluded_junk: urlStatuses.excluded || 0, noisy_queries: noisy.size,
       interrupted: shouldStop(), web_enabled: webEnabled,
       processing_complete: !unresolvedQueries.length && !unresolvedArticles.length,
       // Daily runs are RSS-only by design; the historical backfill covers the web stage.
@@ -85,13 +106,25 @@ async function runCrawl(options, deps) {
     processedThisRun.add(row.url_key);
     const finish = (status, { error = null, articleId = null, fetchMethod = null } = {}) =>
       store.updateUrl(row.url_key, { status, error, articleId, fetchMethod });
+    const junk = junkReason(lists, row.url, row.publisher_domain);
+    if (junk) {
+      finish('excluded', { error: junk });
+      return;
+    }
+    const noisyQuery = noisyOnly(row.url_key);
+    if (noisyQuery && !deps.looksRelevant(row.rss_title)) {
+      finish('filtered', { error: `Only found by a search that returns mostly unrelated articles (${noisyQuery}); ` +
+        'its search title names no tracked brand or topic' });
+      return;
+    }
     if (isBlocked(row.url) || isBlocked(row.publisher_domain) || isListing(row.url)) {
       finish('not-article', { error: 'Blocked source, listing page or PDF' });
       return;
     }
     let info;
     try {
-      info = await deps.fetchArticle(row.url, { rssPublishDate: row.rss_publish_date || '', ensureBrowser });
+      info = await deps.fetchArticle(row.url, { rssPublishDate: row.rss_publish_date || '', ensureBrowser,
+        skipTarget: url => junkReason(lists, url) });
     } catch (err) {
       finish('failed', { error: err.message });
       return;
@@ -106,6 +139,7 @@ async function runCrawl(options, deps) {
     if (fetchMethod === 'browser') browser.countFetch();
     if (fetchMethod) methods[fetchMethod] = (methods[fetchMethod] || 0) + 1;
     const text = info.articleText || '';
+    if (info.excluded) return finish('excluded', { error: info.excluded, fetchMethod });
     if (info.notArticle) return finish('not-article', { error: info.error, fetchMethod });
     if (info.error) {
       finish('failed', { error: info.error, fetchMethod });
@@ -114,6 +148,8 @@ async function runCrawl(options, deps) {
       }
       return;
     }
+    const finalJunk = junkReason(lists, info.finalUrl);
+    if (finalJunk) return finish('excluded', { error: finalJunk, fetchMethod });
     if (!/^https?:\/\//i.test(info.finalUrl || '') || isBlocked(info.finalUrl) || isListing(info.finalUrl)) {
       return finish('not-article', { error: 'Not a publisher article destination', fetchMethod });
     }
@@ -123,6 +159,11 @@ async function runCrawl(options, deps) {
       return finish('not-article', { error: 'Page has a title but no article body (listing or profile page)', fetchMethod });
     }
     if (!info.articleTitle || text.length < MIN_BODY_CHARS) {
+      // A page that still shows no article after maxAttempts reads (tag pages, fund
+      // pages, video pages) is not an article; it no longer slows every later run.
+      if (row.attempts + 1 >= maxAttempts) {
+        return finish('not-article', { error: `No article title/body after ${row.attempts + 1} reads`, fetchMethod });
+      }
       return finish('content-unverified', { error: 'Article title/body could not be verified', fetchMethod });
     }
     if (!info.publishDate) return finish('date-unverified', { error: 'Publication date missing', fetchMethod });
@@ -156,24 +197,26 @@ async function runCrawl(options, deps) {
   // Order: URLs needing no Google News decoding, then links whose RSS title looks
   // relevant, then the rest, so a throttle or stop costs the least useful links.
   // URLs that already failed (often slow browser reads) are retried last.
-  const priority = row => (row.attempts > 0 ? 3 : !articleIdOf(row.url) ? 0 : deps.looksRelevant?.(row.rss_title) ? 1 : 2);
+  // Within each rank, links of approved press sites come first.
+  const priority = row => 2 * (row.attempts > 0 ? 3 : !articleIdOf(row.url) ? 0 : deps.looksRelevant?.(row.rss_title) ? 1 : 2) +
+    (lists.isPress(row.publisher_domain) || lists.isPress(row.url) ? 0 : 1);
 
   async function drain() {
     const pending = unprocessed()
       .map(row => ({ row, rank: priority(row) }))
       .sort((a, b) => a.rank - b.rank)
       .map(item => item.row);
-    // Small batches bound queued work and ensure a stop doesn't start more fetches.
-    for (let index = 0; index < pending.length && !shouldStop(); index += concurrency * 4) {
-      let batch = pending.slice(index, index + concurrency * 4);
+    // Each worker takes the next URL as soon as it is free, so one slow browser
+    // read or CAPTCHA wait does not hold the others back.
+    await runPool(pending, {
+      concurrency,
+      worker: processUrl,
+      shouldStop,
       // While Google throttles decoding, Google News links wait and other URLs are still read.
-      if (deps.isDecodeThrottled?.()) batch = batch.filter(row => !articleIdOf(row.url));
-      const results = await Promise.allSettled(batch.map(row => limit(() => processUrl(row))));
-      const failed = results.find(result => result.status === 'rejected');
-      if (failed) throw failed.reason;
-      // Between batches no article tab is open; an in-flight search defers it.
-      if (!searching) await browser.recycleIfDue();
-    }
+      skip: row => Boolean(deps.isDecodeThrottled?.() && articleIdOf(row.url)),
+      // The browser restarts once no article tab is open; an in-flight search defers it.
+      maintenance: { due: () => !searching && browser.isRecycleDue(), run: async () => { if (!searching) await browser.recycleIfDue(); } },
+    });
   }
 
   // Searches run ahead while articles from earlier searches are read.
@@ -225,7 +268,10 @@ async function runCrawl(options, deps) {
       searching = true;
       try {
         response = task.channel === 'rss'
-          ? await deps.searchRss(task.query, task.dateRange, { shouldStop, pause: () => pause(rssDelayMin, rssDelayMax) })
+          ? await deps.searchRss(task.query, task.dateRange, { shouldStop, pause: () => pause(rssDelayMin, rssDelayMax),
+            // A whole-range feed spanning several months is not split into smaller windows:
+            // the plan already searches each month with the same query.
+            split: !(['whole-range', 'industry'].includes(task.kind) && windows(task.dateRange, 'month').length > 1) })
           : await deps.searchWeb(task.brand, task.query, { dateRange: task.dateRange, maxPages: webMaxPages, shouldStop });
       } catch (err) {
         const value = { status: 'failed', reason: err.message, attempts, checkedAt: new Date().toISOString() };
@@ -251,6 +297,9 @@ async function runCrawl(options, deps) {
         webMaxPages: task.channel === 'web' ? webMaxPages : undefined,
       };
       for (const key of store.recordQueryResult(task, profileName, value, cards, runId)) processedThisRun.delete(key);
+      if (!noisy.has(`${task.channel}|${task.query}`)) {
+        for (const key of store.unfilterUrls(cards.map(card => card.urlKey))) processedThisRun.delete(key);
+      }
       queryState.set(task.id, value);
       scheduleDrain();
     }

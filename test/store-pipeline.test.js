@@ -138,3 +138,28 @@ test('a daily CSV written by the old version keeps its rows when new columns are
   const again = await exportCsv(store, { profile, dateRange: range, withinRange: isPublishDateWithinRange, outputPath: output, daily: true });
   assert.equal(again.added, 0);
 });
+
+test('enrich loads only articles that need work, and export reads only rows near the date range', async t => {
+  const { store } = tempStore(t);
+  const task = { id: 'q1', brand: null, kind: 'industry', channel: 'rss', query: 'q', dateRange: range };
+  const cards = ['done', 'old', 'new', 'edge', 'outside'].map(id => ({ url: `https://a.vn/${id}`, urlKey: `https://a.vn/${id}` }));
+  store.recordQueryResult(task, profile.name, { status: 'done' }, cards);
+  const dates = { done: '2024-01-10T02:00:00.000Z', old: '2024-01-11T02:00:00.000Z', new: '2024-01-12T02:00:00.000Z',
+    // 01:00 on 1 Feb in Vietnam, still outside a January range; 18:00 UTC on 31 Dec is 1 Jan in Vietnam.
+    edge: '2023-12-31T18:00:00.000Z', outside: '2024-01-31T18:00:00.000Z' };
+  for (const [id, publishDate] of Object.entries(dates)) {
+    save(store, id, { publishDate });
+    store.updateUrl(`https://a.vn/${id}`, { status: 'fetched', articleId: id });
+  }
+  store.saveLabel('done', profile.name, { relevance: 'accepted', label: 'X', enrichVersion: ENRICH_VERSION });
+  store.saveLabel('old', profile.name, { relevance: 'accepted', label: 'X', enrichVersion: 'v1' });
+  assert.deepEqual(store.profileArticleIdsDue(profile.name, [ENRICH_VERSION, 'legacy']).sort(), ['edge', 'new', 'old', 'outside']);
+  assert.equal(store.profileArticleIds(profile.name).length, 5);
+  for (const id of ['edge', 'outside', 'new']) {
+    store.saveLabel(id, profile.name, { relevance: 'accepted', label: 'X', enrichVersion: ENRICH_VERSION });
+  }
+  const { selectRows } = require('../src/output/export');
+  const ids = selectRows(store, { profile, brands: profile.brands, dateRange: range, withinRange: isPublishDateWithinRange })
+    .map(row => row.article_id).sort();
+  assert.deepEqual(ids, ['done', 'edge', 'new', 'old']);
+});
